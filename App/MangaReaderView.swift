@@ -609,6 +609,13 @@ struct MangaReaderView: View {
         .onAppear { store.hidesSidebar = true }
         .onDisappear { store.hidesSidebar = false; store.readerChromeVisible = true }
         .onChange(of: chrome, initial: true) { _, shown in store.readerChromeVisible = shown }
+        // Esc is the way out once the bars hide: the window toolbar, Back button, sidebar and traffic
+        // lights are already gone, and the close button's cancel shortcut sits on the faded chrome.
+        .onExitCommand {
+            if showsChapters { showsChapters = false }
+            else if chrome { close() }
+            else { withAnimation { chrome = true } }
+        }
         #endif
         #if os(tvOS)
         .onExitCommand { if chrome { close() } else { withAnimation { chrome = true } } }
@@ -1805,6 +1812,12 @@ private struct MangaReaderChrome: View {
             guard shown else { return }
             Task { try? await Task.sleep(for: .milliseconds(80)); playFocused = true }
         }
+        #endif
+        #if os(macOS)
+        // On the Mac a view at opacity 0 still takes clicks. The video player and the music bar turn hit
+        // testing off with the fade; without that the hidden bars sit over the pages, the tap that should
+        // bring Close and the other controls back never arrives, and the reader cannot be left (#10227).
+        .allowsHitTesting(visible)
         #endif
         // 淡出時不關 hit testing：opacity 0 本來就不接收觸控，但在 iOS 17 上把整塊視圖設為不接收觸控
         // 會關掉從其中按鈕開啟的選單，所以首次點右上方 icon 看似沒反應（播放器 #1449 的同一個問題）。
