@@ -6,6 +6,11 @@ public struct HistorySwipeSelection {
     private let adding: Bool
     private var visited = Set<String>()
 
+    /// A sideways drag selects; a vertical one is left for the page to scroll (#10254).
+    public static func begins(along movement: CGPoint) -> Bool {
+        abs(movement.x) > abs(movement.y)
+    }
+
     public init(start: CGPoint, adding: Bool) {
         last = start
         self.adding = adding

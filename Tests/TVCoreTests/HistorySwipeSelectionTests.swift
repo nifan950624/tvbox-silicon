@@ -14,6 +14,15 @@ import Testing
     #expect(selected == ["a", "b", "previous"])
 }
 
+@Test func swipeHistoryBeginsOnlyWhenTheDragIsSideways() {
+    #expect(HistorySwipeSelection.begins(along: CGPoint(x: 40, y: 10)))
+    #expect(HistorySwipeSelection.begins(along: CGPoint(x: -40, y: 12)))
+    #expect(!HistorySwipeSelection.begins(along: CGPoint(x: 10, y: 40)))
+    #expect(!HistorySwipeSelection.begins(along: CGPoint(x: 8, y: -36)))
+    #expect(!HistorySwipeSelection.begins(along: CGPoint(x: 20, y: 20)))
+    #expect(!HistorySwipeSelection.begins(along: .zero))
+}
+
 @Test func swipeHistoryRemovesAndIgnoresStaleFrames() {
     let frames = ["a": CGRect(x: 0, y: 0, width: 10, height: 10),
                   "b": CGRect(x: 20, y: 0, width: 10, height: 10),

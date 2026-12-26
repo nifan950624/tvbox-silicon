@@ -1,5 +1,8 @@
 import SwiftUI
 import TVCore
+#if os(iOS)
+import UIKit
+#endif
 
 /// Watched titles, newest first: resume where you left off, or select titles to remove.
 struct PlaybackHistoryView: View {
@@ -14,11 +17,8 @@ struct PlaybackHistoryView: View {
     #endif
     #if os(iOS)
     @State private var selectionFrames: [String: CGRect] = [:]
-    @State private var swipe: HistorySwipeSelection?
-    @State private var ignoredSwipe = false
     /// When a swipe last selected, so the tap a short one ends in doesn't undo it.
     @State private var lastSwipe = Date.distantPast
-    @GestureState private var swiping = false
     private static let selectionSpace = "historySelection"
     #endif
     @State private var confirmsDelete = false
@@ -119,17 +119,10 @@ struct PlaybackHistoryView: View {
                 #if os(iOS)
                 .coordinateSpace(name: Self.selectionSpace)
                 .onPreferenceChange(HistorySelectionFrames.self) { selectionFrames = $0 }
-                .simultaneousGesture(selectionSwipe, including: managing ? .all : .subviews)
-                .onChange(of: swiping) { _, active in
-                    if !active { swipe = nil; ignoredSwipe = false }
-                }
-                .onChange(of: entries.map(\.id)) {
-                    // A new filter/profile or changed history invalidates the hit targets for this drag.
-                    if swiping { swipe = nil; ignoredSwipe = true }
-                }
-                .onChange(of: managing) {
-                    swipe = nil
-                    if swiping { ignoredSwipe = true }
+                .background {
+                    HistorySelectionSwipe(enabled: managing, frames: selectionFrames, eligible: entries.map(\.id),
+                                          selected: $selected) { lastSwipe = Date() }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 #endif
                 .tvFocusSection()
@@ -137,31 +130,6 @@ struct PlaybackHistoryView: View {
             .pageContainer()
         }
     }
-
-    #if os(iOS)
-    /// Begin with a horizontal swipe on a card in Manage mode; a vertical drag remains a normal scroll.
-    /// Once the direction has been chosen, every crossed card has the starting card's new selection state.
-    private var selectionSwipe: some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .named(Self.selectionSpace))
-            .updating($swiping) { _, active, _ in active = true }
-            .onChanged { value in
-                guard managing, !ignoredSwipe else { return }
-                if swipe == nil {
-                    guard abs(value.translation.width) > abs(value.translation.height),
-                          let id = selectionFrames.first(where: { $0.value.contains(value.startLocation) })?.key else {
-                        ignoredSwipe = true
-                        return
-                    }
-                    swipe = HistorySwipeSelection(start: value.startLocation, adding: !selected.contains(id))
-                }
-                if var current = swipe {
-                    current.visit(value.location, frames: selectionFrames, eligible: Set(entries.map(\.id)), selected: &selected)
-                    swipe = current
-                    lastSwipe = Date()
-                }
-            }
-    }
-    #endif
 
     /// All, Videos and Music, so music played from a listening source doesn't bury the videos watched (#6933).
     private var kindFilter: some View {
@@ -347,6 +315,131 @@ private struct HistorySelectionFrames: PreferenceKey {
     static let defaultValue: [String: CGRect] = [:]
     static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
         value.merge(nextValue()) { _, latest in latest }
+    }
+}
+
+/// Horizontal swipe-select on Playback History cards while managing (#6227). A UIKit pan on the page's
+/// scroll view, as Sources' group swipe is: a SwiftUI drag on the grid stops the page scrolling on iOS 18
+/// and later (#10254). It begins only for a sideways swipe that starts on a card, so a vertical drag still
+/// scrolls. Once the direction has been chosen, every crossed card has the starting card's new selection state.
+private struct HistorySelectionSwipe: UIViewRepresentable {
+    var enabled: Bool
+    var frames: [String: CGRect]
+    var eligible: [String]
+    @Binding var selected: Set<String>
+    var swiped: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> Anchor {
+        context.coordinator.parent = self
+        let view = Anchor()
+        view.coordinator = context.coordinator
+        context.coordinator.anchor = view
+        return view
+    }
+
+    func updateUIView(_ view: Anchor, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.anchor = view
+        view.coordinator = context.coordinator
+        view.syncPan()
+    }
+
+    static func dismantleUIView(_ view: Anchor, coordinator: Coordinator) {
+        view.detach()
+        coordinator.detach()
+    }
+
+    final class Anchor: UIView {
+        weak var coordinator: Coordinator?
+        /// Only marks the grid; touches go to the cards.
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            syncPan()
+        }
+        func syncPan() { coordinator?.attach(from: self) }
+        func detach() { coordinator?.detach() }
+    }
+
+    @MainActor final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: HistorySelectionSwipe?
+        weak var anchor: Anchor?
+        private weak var scroll: UIScrollView?
+        private var pan: UIPanGestureRecognizer?
+        private var swipe: HistorySwipeSelection?
+
+        func attach(from anchor: Anchor) {
+            self.anchor = anchor
+            guard parent?.enabled == true, anchor.window != nil else {
+                detach()
+                return
+            }
+            var view: UIView? = anchor.superview
+            while let current = view, !(current is UIScrollView) { view = current.superview }
+            guard let scroll = view as? UIScrollView else { return }
+            if self.scroll !== scroll || pan == nil {
+                detach()
+                let pan = UIPanGestureRecognizer(target: self, action: #selector(handle(_:)))
+                pan.maximumNumberOfTouches = 1
+                pan.cancelsTouchesInView = false
+                pan.delegate = self
+                pan.name = "history.selectionSwipe"
+                scroll.addGestureRecognizer(pan)
+                // Vertical drags fail this pan, then the page scrolls; a sideways swipe keeps the scroll from starting.
+                scroll.panGestureRecognizer.require(toFail: pan)
+                self.pan = pan
+                self.scroll = scroll
+            }
+            pan?.isEnabled = true
+        }
+
+        func detach() {
+            if let pan { pan.view?.removeGestureRecognizer(pan) }
+            pan = nil
+            scroll = nil
+            swipe = nil
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let parent, parent.enabled, let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let anchor else { return false }
+            guard HistorySwipeSelection.begins(along: pan.velocity(in: anchor)) else { return false }
+            let start = Self.start(of: pan, in: anchor)
+            let eligible = Set(parent.eligible)
+            return parent.frames.contains { eligible.contains($0.key) && $0.value.contains(start) }
+        }
+
+        @objc private func handle(_ pan: UIPanGestureRecognizer) {
+            guard var parent, parent.enabled, let anchor else { return }
+            let point = pan.location(in: anchor)
+            switch pan.state {
+            case .began:
+                let start = Self.start(of: pan, in: anchor)
+                let eligible = Set(parent.eligible)
+                guard let id = parent.frames.first(where: { eligible.contains($0.key) && $0.value.contains(start) })?.key else { return }
+                var current = HistorySwipeSelection(start: start, adding: !parent.selected.contains(id))
+                current.visit(point, frames: parent.frames, eligible: eligible, selected: &parent.selected)
+                swipe = current
+                parent.swiped()
+                self.parent = parent
+            case .changed:
+                guard var current = swipe else { return }
+                current.visit(point, frames: parent.frames, eligible: Set(parent.eligible), selected: &parent.selected)
+                swipe = current
+                parent.swiped()
+                self.parent = parent
+            default:
+                swipe = nil
+            }
+        }
+
+        private static func start(of pan: UIPanGestureRecognizer, in view: UIView) -> CGPoint {
+            let location = pan.location(in: view)
+            let translation = pan.translation(in: view)
+            return CGPoint(x: location.x - translation.x, y: location.y - translation.y)
+        }
     }
 }
 #endif
