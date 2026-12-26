@@ -497,6 +497,7 @@ struct DiscoverView: View {
                 .modifier(DiscoverQAAnchor())
                 #endif
                 .refreshable {
+                    PosterRetry.shared.ask()
                     let feeds = activeDoubanFeeds
                     if !feeds.isEmpty {
                         async let douban: Void = model.loadDouban(feeds, refresh: true)
@@ -520,9 +521,9 @@ struct DiscoverView: View {
         .toolbar(.visible, for: .navigationBar)
         .toolbarBackground(.hidden, for: .navigationBar)
         #if os(tvOS)
-        .toolbarColorScheme(.dark, for: .navigationBar)
+        .barsColorScheme(.dark)
         #else
-        .toolbarColorScheme(heroShown && usesPosterTint ? (heroState.paint?.isDark == false ? .light : .dark) : (systemScheme == .light ? .light : .dark), for: .navigationBar)
+        .barsColorScheme(heroShown && usesPosterTint ? (heroState.paint?.isDark == false ? .light : .dark) : (systemScheme == .light ? .light : .dark))
         #endif
         #endif
         #if os(tvOS)
@@ -676,6 +677,7 @@ struct DiscoverView: View {
     private func refreshCovers() {
         guard !refreshingCovers else { return }
         refreshingCovers = true
+        PosterRetry.shared.ask()
         Task {
             let feeds = activeDoubanFeeds
             if !feeds.isEmpty {
@@ -1636,6 +1638,10 @@ private struct DiscoverNativeHeroPager: UIViewRepresentable {
         var moving = false
         /// The page that move is heading for: where a released swipe will come to rest, or the dot's page.
         var heading: Int?
+        /// Where the swipe began, and whether it pulled on past the last page: then, once the pages are back in place,
+        /// the first one follows as if its dot was tapped (`HeroLoop`).
+        private var dragStart: CGFloat = 0
+        private var goesRound = false
         init(_ parent: DiscoverNativeHeroPager) { self.parent = parent }
         var selectedIndex: Int { parent.selection.flatMap { key in parent.items.firstIndex { $0.key == key } } ?? 0 }
         func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int { parent.items.count }
@@ -1655,10 +1661,15 @@ private struct DiscoverNativeHeroPager: UIViewRepresentable {
             }.margins(.all, 0)
             return cell
         }
-        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) { moving = true; heading = nil; parent.dragging(true) }
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            moving = true; heading = nil; goesRound = false; dragStart = scrollView.contentOffset.x
+            parent.dragging(true)
+        }
         func scrollViewWillEndDragging(_ scrollView: UIScrollView, withVelocity velocity: CGPoint, targetContentOffset: UnsafeMutablePointer<CGPoint>) {
             guard scrollView.bounds.width > 0 else { return }
             heading = Int((targetContentOffset.pointee.x / scrollView.bounds.width).rounded())
+            goesRound = HeroLoop.goesRound(from: Double(dragStart), released: Double(scrollView.contentOffset.x),
+                                           end: Double(scrollView.contentSize.width - scrollView.bounds.width))
         }
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard scrollView.bounds.width > 0 else { return }
@@ -1674,6 +1685,10 @@ private struct DiscoverNativeHeroPager: UIViewRepresentable {
             parent.selection = parent.items[index].key
             parent.dragging(false)
             if needsReload, let view = scrollView as? UICollectionView { needsReload = false; view.reloadData() }
+            if goesRound {
+                goesRound = false
+                withAnimation(.easeInOut(duration: 0.35)) { parent.selection = parent.items[0].key }
+            }
         }
         /// Ends a move the pager can no longer end by itself. When the pager leaves the window partway through a swipe
         /// or a page dot's animation (another tab chosen, a title opened), UIKit stops the motion where it is and sends
@@ -1683,6 +1698,7 @@ private struct DiscoverNativeHeroPager: UIViewRepresentable {
             guard view.bounds.width > 0, !parent.items.isEmpty, !view.isTracking else { return }
             let page = view.contentOffset.x / view.bounds.width
             guard moving || view.isDecelerating || abs(page - page.rounded()) > 0.001 else { return }
+            goesRound = false
             let index = min(max(heading ?? Int(page.rounded()), 0), parent.items.count - 1)
             let x = CGFloat(index) * view.bounds.width
             // Setting the offset without animation also stops a deceleration that is still running.
@@ -1860,18 +1876,44 @@ private struct DiscoverHeroLogo: View {
     let logo: URL?
     var leads = false
     @State private var failed = false
+    @State private var aspect: CGFloat?
     var body: some View {
         Group {
             if leads {
                 HeroLeadingLogo(name: item.displayName, logo: logo)
             } else if let logo, !failed {
-                TMDBArtwork(url: logo, maxPixels: 1000, fill: false, onFailure: { failed = true })
+                TMDBArtwork(url: logo, maxPixels: 1000, fill: false, aspect: $aspect, onFailure: { failed = true })
                     .accessibilityLabel(item.name)
+                    .overlay(alignment: .bottom) {
+                        if aspect == nil, TMDBArtwork.cached(logo) == nil {
+                            HeroTitleWait(name: item.displayName, weight: .semibold, centred: true)
+                        }
+                    }
             } else {
                 Text(item.displayName).font(.system(size: 40, weight: .semibold))
                     .multilineTextAlignment(.center).lineLimit(2).minimumScaleFactor(0.6)
             }
         }
+    }
+}
+
+/// The title in words while its logo is on its way (#10127): on a slow connection the poster had no name for many seconds.
+/// Most logos arrive at once, so the words wait a moment rather than flash by; the logo then fades in as they fade out.
+private struct HeroTitleWait: View {
+    let name: String
+    let weight: Font.Weight
+    let centred: Bool
+    @State private var shown = false
+    var body: some View {
+        Text(name).font(.system(size: 40, weight: weight))
+            .multilineTextAlignment(centred ? .center : .leading).lineLimit(2).minimumScaleFactor(0.6)
+            .opacity(shown ? 1 : 0)
+            .transition(.opacity)
+            .accessibilityHidden(true)
+            .task {
+                try? await Task.sleep(for: .milliseconds(500))
+                if !Task.isCancelled { withAnimation(.easeOut(duration: 0.25)) { shown = true } }
+            }
     }
 }
 
@@ -1892,6 +1934,9 @@ struct HeroLeadingLogo: View {
             TMDBArtwork(url: logo, maxPixels: 1000, fill: false, aspect: $aspect, onFailure: { failed = true })
                 .frame(width: width, height: width / shape)
                 .opacity(known == nil ? 0 : 1)
+                .overlay(alignment: .bottomLeading) {
+                    if known == nil { HeroTitleWait(name: name, weight: .bold, centred: false).frame(width: box.width, alignment: .leading) }
+                }
                 .accessibilityLabel(name)
         } else {
             Text(name).font(.system(size: 40, weight: .bold)).multilineTextAlignment(.leading).lineLimit(2).minimumScaleFactor(0.6)
@@ -2443,11 +2488,14 @@ private struct DiscoverListView: View {
         .background { DiscoverCanvas(poster: items.first?.poster) }
         .foregroundStyle(.white).preferredColorScheme(.dark)
         .navigationTitle(feed.title)
+        #if os(macOS)
+        .darkToolbarTitle()
+        #endif
         #if os(iOS)
         // This page is painted dark whatever the system setting. Without a dark toolbar scheme the title and
         // back button use the system's light-mode ink, invisible against the dark canvas (#7392), as on the
         // Douban list page.
-        .toolbarColorScheme(.dark, for: .navigationBar)
+        .barsColorScheme(.dark)
         #endif
         .toolbar { ToolbarItem(placement: .primaryAction) { DiscoverGridSizeMenu(size: $gridSize) } }
         .task {
@@ -2833,6 +2881,9 @@ private struct DoubanListView: View {
         .toolbar(.hidden, for: .navigationBar)
         #else
         .navigationTitle(feed.title)
+        #if os(macOS)
+        .darkToolbarTitle()
+        #endif
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 sortMenu
@@ -2843,7 +2894,7 @@ private struct DoubanListView: View {
         // This page is painted dark whatever the system setting. Without a dark toolbar scheme the title and
         // back button use the system's light-mode ink, invisible against the dark scroll-edge background until
         // a scroll gives the bar an opaque one; dark mode happened to work because its ink was already light.
-        .toolbarColorScheme(.dark, for: .navigationBar)
+        .barsColorScheme(.dark)
         #endif
         #endif
         .background { DiscoverCanvas(poster: items.first?.cover) }

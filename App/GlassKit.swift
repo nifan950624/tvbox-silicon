@@ -318,6 +318,13 @@ extension View {
         }
     }
 
+    /// A page painted dark whatever the window's appearance, with its title in the toolbar: on macOS 26 the title stands
+    /// straight on the page, and in Light Mode it was black on black (#9904). The toolbar and its scroll edge stay as they
+    /// are; macOS 15 draws its band behind the title.
+    @ViewBuilder func darkToolbarTitle() -> some View {
+        if #available(macOS 26, *) { background { DetailToolbarAppearance(scheme: .dark) } } else { self }
+    }
+
     /// A page with no toolbar band, as Discover: the toolbar's buttons float over the page, which fades under them.
     func bandlessToolbar() -> some View { heroUnderToolbar(false) }
 
@@ -346,7 +353,7 @@ extension View {
     /// Keep the canvas from `blendingTabBar` visible at the scroll edge so posters don't show through
     /// the tab bar (#2254, #8378). The floating bar on iOS 26 has its own material.
     @ViewBuilder func opaqueTabBar() -> some View {
-        if #available(iOS 26, *) { self } else { toolbarBackground(.visible, for: .tabBar) }
+        if #available(iOS 26, *) { self } else if FloatingTabBar.inUse { self } else { toolbarBackground(.visible, for: .tabBar) }
     }
 
     /// iOS 26: the tab bar shrinks to the current tab while scrolling down, unless switched off in Settings.
@@ -356,15 +363,28 @@ extension View {
     #endif
 
     /// Before iOS 26 the tab bar is a band of the system's grey chrome material, which clashed with the theme's canvas
-    /// under it (#3863); iOS 26's glass floats over the page instead. Here it takes the canvas's own colour.
+    /// under it (#3863); iOS 26's glass floats over the page instead. Here it takes the canvas's own colour on an iPad; on an
+    /// iPhone it has no band at all, and `FloatingTabBar` draws a floating capsule of glass behind the tabs.
     /// The tab bar reads this from the page on top of a tab's stack, so every stack's root and pushed pages get it.
     @ViewBuilder func blendingTabBar() -> some View {
         #if os(iOS)
-        if #available(iOS 26, *) { self } else { toolbarBackground(Backdrop.foot, for: .tabBar) }
+        if #available(iOS 26, *) { self } else if FloatingTabBar.inUse { toolbarBackground(.hidden, for: .tabBar) } else { toolbarBackground(Backdrop.foot, for: .tabBar) }
         #else
         self
         #endif
     }
+
+    #if !os(macOS)
+    /// Light or dark ink for the bars over a page that paints itself: the navigation bar, and the floating tab bar, whose
+    /// glass turns with it. The glass of iOS 26 sees for itself what lies under it; the mini player in it is told.
+    @ViewBuilder func barsColorScheme(_ scheme: ColorScheme?) -> some View {
+        #if os(iOS)
+        toolbarColorScheme(scheme, for: .navigationBar).background { FloatingBarInk(scheme: scheme) }
+        #else
+        toolbarColorScheme(scheme, for: .navigationBar)
+        #endif
+    }
+    #endif
 
     // iOS 17 and tvOS 17 stand-ins for iOS 18 and tvOS 18 APIs. macOS 15 always takes the first branch.
 
@@ -459,6 +479,7 @@ private struct DetailToolbarAppearance: NSViewRepresentable {
             let controller = ToolbarAppearanceController.forWindow(window)
             controller.update(token: ObjectIdentifier(self), anchor: self, scheme: newScheme)
             if changed || newScheme != nil { controller.scheduleSync() }
+            if changed { controller.settle() }
         }
 
         func detach() {
@@ -482,6 +503,7 @@ private struct DetailToolbarAppearance: NSViewRepresentable {
             let controller = ToolbarAppearanceController.forWindow(window)
             controller.update(token: ObjectIdentifier(self), anchor: self, scheme: scheme)
             controller.scheduleSync()
+            controller.settle()
         }
 
         override func layout() {
@@ -515,8 +537,23 @@ private struct DetailToolbarAppearance: NSViewRepresentable {
     private var entries: [Entry] = []
     private var styled: [WeakView] = []
     private var pendingSync = false
+    private var settling: Task<Void, Never>?
 
     private init(window: NSWindow) { self.window = window }
+
+    /// Before macOS 26 SwiftUI can put the pushed page's Back button in the toolbar after the page itself has appeared,
+    /// and it stayed black over dark art (#10094): the toolbar is gone over again as the push settles.
+    func settle() {
+        guard #unavailable(macOS 26) else { return }
+        settling?.cancel()
+        settling = Task { [weak self] in
+            for wait in [0.15, 0.35, 0.7] {
+                try? await Task.sleep(for: .seconds(wait))
+                guard !Task.isCancelled else { return }
+                self?.sync()
+            }
+        }
+    }
 
     static func forWindow(_ window: NSWindow) -> ToolbarAppearanceController {
         if let existing = table.object(forKey: window) { return existing }
@@ -1117,7 +1154,7 @@ struct StatusNotice: View {
 }
 
 #if !os(tvOS)
-private struct FilterChipStyle: ButtonStyle {
+struct FilterChipStyle: ButtonStyle {
     let selected: Bool
     /// Its row draws the selection's glass (`ChipHighlight`).
     var highlighted = false
@@ -1457,8 +1494,16 @@ struct PosterTitleRows: PreferenceKey {
 private struct PosterTitleRowsEnvironmentKey: EnvironmentKey {
     static let defaultValue: [Int: CGFloat]? = nil
 }
+private struct FullPosterTitlesKey: EnvironmentKey {
+    static let defaultValue = false
+}
 
 extension EnvironmentValues {
+    /// Only a scrollable grid opts into the full-title layout; fixed-height shelves and Apple TV stay compact.
+    var fullPosterTitles: Bool {
+        get { self[FullPosterTitlesKey.self] }
+        set { self[FullPosterTitlesKey.self] = newValue }
+    }
     /// Nil outside a grid that levels its poster titles.
     var posterTitleRows: [Int: CGFloat]? {
         get { self[PosterTitleRowsEnvironmentKey.self] }
@@ -1467,12 +1512,26 @@ extension EnvironmentValues {
 }
 
 private struct LevelsPosterTitles: ViewModifier {
+    let allowsFullTitles: Bool
     @State private var rows: [Int: CGFloat] = [:]
+    #if !os(tvOS)
+    @StoredSetting(PosterTitlePreference.key) private var showsFullTitles = PosterTitlePreference.standard
+    #endif
+    private var fullTitles: Bool {
+        #if os(tvOS)
+        false
+        #else
+        allowsFullTitles && showsFullTitles
+        #endif
+    }
     func body(content: Content) -> some View {
         content
             .coordinateSpace(name: PosterTitleRows.space)
             .onPreferenceChange(PosterTitleRows.self) { new in if new != rows { rows = new } }
-            .environment(\.posterTitleRows, rows)
+            // In the full-title layout, let the row's tallest card set its height naturally. Feeding measurements
+            // of potentially very tall titles back into the row's position can otherwise move all the later rows.
+            .environment(\.posterTitleRows, fullTitles ? nil : rows)
+            .environment(\.fullPosterTitles, fullTitles)
     }
 }
 
@@ -1480,7 +1539,9 @@ extension View {
     /// On a grid of `PosterCard`s: the cards of one row give their titles the same height, the tallest title's, so a
     /// title that wraps to two lines doesn't leave its neighbours' captions a line higher. A row whose titles all fit
     /// one line stays one line tall.
-    func levelsPosterTitles() -> some View { modifier(LevelsPosterTitles()) }
+    func levelsPosterTitles(allowsFullTitles: Bool = false) -> some View {
+        modifier(LevelsPosterTitles(allowsFullTitles: allowsFullTitles))
+    }
 }
 
 /// Two-line card title that always takes two lines of height (so cards in a grid row match)
@@ -1659,7 +1720,7 @@ struct PosterFile {
             if routed != resource.url {
                 data = try await MetadataProxy.first(relay: { try await HTTPClient().get(routed, headers: sent).0 },
                                                      host: { try await HTTPClient().get(resource.url, headers: sent).0 })
-            } else { data = try await HTTPClient().get(resource.url, headers: sent).0 }
+            } else { data = try await HTTPClient().get(MediaServerArtwork.live(resource.url), headers: sent).0 }
         }
         return PosterFile(data: data) {
             guard cached == nil, !inline else { return }
@@ -1775,6 +1836,24 @@ private actor PosterLoader {
     }
 }
 
+/// Asks the covers that gave up to load again (#9904): on a refresh, and when Load Pictures and Info Through Yingxia is
+/// switched, which changes where they are fetched from.
+@MainActor @Observable final class PosterRetry {
+    static let shared = PosterRetry()
+    /// Only covers that failed read it, so a change evaluates none of the others.
+    private(set) var round = 1
+    @ObservationIgnored private var setting: NSKeyValueObservation?
+    private init() {
+        setting = UserDefaults.standard.observe(\.metadataProxy) { _, _ in Task { @MainActor in PosterRetry.shared.ask() } }
+    }
+    func ask() { round += 1 }
+}
+
+private extension UserDefaults {
+    /// `MetadataProxy.key`, for key-value observing.
+    @objc dynamic var metadataProxy: Bool { MetadataProxy.enabled }
+}
+
 struct PosterImage: View {
     let url: URL?
     var headers: [String: String] = [:]
@@ -1796,7 +1875,14 @@ struct PosterImage: View {
     /// Called when the cover still couldn't be loaded after its retry, so the view can show another picture instead
     /// (#5042: the History card falls back to the library's cover for the title).
     var onFailure: (@MainActor () -> Void)? = nil
+    /// A book's cover: the drawn one stands in when there is no picture, and with `atOnce` while it loads too.
+    var drawn: DrawnCover? = nil
+    var atOnce = false
     @State private var bitmap: PosterBitmap?
+    /// Both tries failed. The cover is asked for again when its card comes back on screen, and with `PosterRetry`: it
+    /// stayed a placeholder until the page was left and opened again (#9904).
+    @State private var failed = false
+    @State private var retries = 0
     #if os(macOS)
     @Environment(\.displayScale) private var displayScale
     #endif
@@ -1818,6 +1904,8 @@ struct PosterImage: View {
         let width: Int, height: Int
         var size: CGSize { CGSize(width: width, height: height) }
     }
+    /// The loading task's identity: the request, and how often it was asked for again after failing.
+    private struct Attempt: Hashable { let request: Request, retries: Int }
     private struct Request: Hashable { let resource: PosterResource?, pixels: Int, shape: CGFloat?, fill: Fill?, trim: Bool }
     /// A reference the view holds on to; writing it redraws nothing.
     private final class Kept {
@@ -1850,14 +1938,22 @@ struct PosterImage: View {
         #endif
     }
 
+    private var standIn: DrawnCover? { atOnce || failed || url == nil ? drawn : nil }
+
     private func cover(_ request: Request) -> some View {
         let drawn = shown(request)
         let blank = drawn == nil
         return artwork(drawn)
         .contentShape(.rect)
-        .task(id: request) {
+        .onAppear { if failed { retries += 1 } }
+        .onChange(of: failed ? PosterRetry.shared.round : 0) { before, _ in
+            // From 0 it only just failed.
+            if failed, before > 0 { retries += 1 }
+        }
+        .task(id: Attempt(request: request, retries: retries)) {
             // Only real changes: each write here evaluates the cover again, and a rail's cards all appear at once.
             if bitmap != nil { bitmap = nil }
+            if failed { failed = false }
             guard let resource else { return }
             // The loader already holds it, and `shown` usually drew it in the first frame: nothing to load or to set,
             // only a reference to keep, as the loader may let it go.
@@ -1893,8 +1989,10 @@ struct PosterImage: View {
                 aspect?.wrappedValue = image.aspect
                 return
             }
+            if Task.isCancelled { return }
+            failed = true
             // Both tries failed: let a card with a fallback picture show it (#5042).
-            if !Task.isCancelled, let onFailure { await onFailure() }
+            onFailure?()
         }
     }
 
@@ -1942,7 +2040,7 @@ struct PosterImage: View {
     /// One image, cropped to the frame and never clipped: a borderless button lifts the first image in its label and
     /// draws the glass rim around it, which a clip would cut off, as on Discover's covers.
     private func artwork(_ bitmap: PosterBitmap?) -> some View {
-        TVCoverImage(image: bitmap?.image, symbol: symbol)
+        TVCoverImage(image: bitmap?.image ?? standIn.flatMap { DrawnCover.picture(title: $0.title, author: $0.author, wordless: $0.wordless) }, symbol: symbol)
     }
 
     static let placeholder: CGImage = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1)).image { context in
@@ -1962,8 +2060,10 @@ struct PosterImage: View {
     #else
     private func artwork(_ bitmap: PosterBitmap?) -> some View {
         ZStack {
-            Color(white: 0.20)
-            if let symbol { Image(systemName: symbol).font(.title2).foregroundStyle(.white.opacity(0.55)) }
+            if bitmap == nil, let standIn { standIn } else {
+                Color(white: 0.20)
+                if let symbol { Image(systemName: symbol).font(.title2).foregroundStyle(.white.opacity(0.55)) }
+            }
             if let bitmap { Color.clear.overlay { Image(decorative: bitmap.image, scale: 1).resizable().scaledToFill() } }
         }
         // A filled cover is wider than its frame; clip its drawing and its hit area, or the overflow
@@ -2054,6 +2154,7 @@ struct PosterCard: View {
     }
     /// The title heights of the grid's rows, when the grid levels them (`levelsPosterTitles`), and this card's row.
     @Environment(\.posterTitleRows) private var titleRows
+    @Environment(\.fullPosterTitles) private var fullTitles
     @State private var titleRow: Int?
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -2096,7 +2197,9 @@ struct PosterCard: View {
             // title too long for two lines is still cut in the middle, not at the tail: the season number usually sits
             // at the end of the title (#3244). Leading, because a button centres its label's wrapped lines.
             Text(name).font(Self.titleFont).foregroundStyle(.primary)
-                .lineLimit(2).truncationMode(.middle).multilineTextAlignment(.leading)
+                .lineLimit(PosterTitlePreference.lineLimit(fullTitles: fullTitles))
+                .fixedSize(horizontal: false, vertical: fullTitles)
+                .truncationMode(.middle).multilineTextAlignment(.leading)
                 #if os(tvOS)
                 .modifier(FocusedTitleScroll(name: name, font: Self.titleFont, enabled: scrollsLongTitle))
                 #endif

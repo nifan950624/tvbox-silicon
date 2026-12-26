@@ -84,7 +84,7 @@ public actor WebDAV {
 
     func source(_ server: AListServer, path: String, name: String) async throws -> CloudStreams.Source {
         let size = try await entries(server, path: path, folder: false, depth: 0).first?.size ?? 0
-        return CloudStreams.Source(url: try Self.url(server, path: path, folder: false), headers: Self.headers(server), length: Int(size), name: name)
+        return CloudStreams.Source(url: ServerAddresses.live(try Self.url(server, path: path, folder: false), server), headers: Self.headers(server), length: Int(size), name: name)
     }
 
     private func entries(_ server: AListServer, path: String, folder: Bool, depth: Int) async throws -> [Entry] {
@@ -102,8 +102,7 @@ public actor WebDAV {
     }
 
     private func refusal(_ server: AListServer) -> Error {
-        server.username.isEmpty ? CloudFilesError.signInRequired(server.name)
-            : TVError.unsupported(L10n.text("%@ didn't accept the user name and password.", server.name))
+        server.signInRefused
     }
 
     private func propfind(_ server: AListServer, path: String, folder: Bool, depth: Int) async throws -> (status: Int, data: Data, url: URL?) {
@@ -114,7 +113,7 @@ public actor WebDAV {
         request.setValue(HTTPClient.userAgent, forHTTPHeaderField: "User-Agent")
         Self.headers(server).forEach { request.setValue($1, forHTTPHeaderField: $0) }
         request.httpBody = Data(#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>"#.utf8)
-        let (data, response) = try await session.data(for: request, delegate: KeepAccount.shared)
+        let (data, response) = try await ServerAddresses.data(for: request, of: server, session: session, delegate: KeepAccount.shared)
         return ((response as? HTTPURLResponse)?.statusCode ?? 0, data, response.url)
     }
 

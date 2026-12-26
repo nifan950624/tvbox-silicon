@@ -1,3 +1,4 @@
+import os
 import SwiftUI
 import TVCore
 
@@ -40,6 +41,7 @@ struct LiveView: View {
                                                remove: { historyData = SearchHistory.encode(SearchHistory.removing($0, from: past)) }) { item in
                                     query = item; remember(item); searchFocused = false
                                 }
+                                RecentLiveRow()
                                 LiveSourceGrid(sources: sources, grouped: true)
                                 if showsFavoriteChannels, !store.visibleFavorites(.live).isEmpty {
                                     favoriteChannels
@@ -155,15 +157,141 @@ extension LiveView {
               let source = store.liveSources.first(where: { $0.id == last.source }) else { return }
         resuming = true
         defer { resuming = false }
-        var channel = last.channel, lineup = LiveLineup(title: source.name, channels: [last.channel]), guide: LiveGuide?
-        if let playlist = try? await HTTPClient().playlist(source) {
-            guard let found = last.match(in: playlist.channels) else { return }
-            channel = found
-            lineup = LiveLineup(title: source.name, channels: playlist.channels)
-            guide = LiveGuide.forPlaylist(source, named: playlist.guide, channels: playlist.channels, in: store)
+        guard let playlist = try? await HTTPClient().playlist(source) else {
+            guard !Task.isCancelled, store.playing == nil else { return }
+            return store.watch(last.channel, in: LiveLineup(title: source.name, channels: [last.channel]), source: source)
         }
-        guard !Task.isCancelled, store.playing == nil else { return }
-        store.watch(channel, in: lineup, guide: guide, source: source)
+        guard let found = last.match(in: playlist.channels), !Task.isCancelled, store.playing == nil else { return }
+        store.watch(found, from: playlist, of: source)
+    }
+}
+
+/// A playlist as `HTTPClient.playlist` loads it.
+typealias LivePlaylist = (channels: [Channel], guide: String?)
+
+extension Store {
+    /// Plays a playlist's channel as its channel list does, with the rest of the playlist and its guide.
+    func watch(_ channel: Channel, from playlist: LivePlaylist, of source: LiveSource) {
+        watch(channel, in: LiveLineup(title: source.name, channels: playlist.channels),
+              guide: LiveGuide.forPlaylist(source, named: playlist.guide, channels: playlist.channels, in: self), source: source)
+    }
+}
+
+/// The channels watched lately, at the top of the Live page: one tap plays, with no playlist to choose first (#10028,
+/// #9753). The channel is found again in its playlist as that loads now, so the player switches through the whole playlist;
+/// a playlist that takes too long, or no longer lists it, leaves the kept address and the other recent channels.
+struct RecentLiveRow: View {
+    @Environment(Store.self) private var store
+    @State private var opening: String?
+    @State private var task: Task<Void, Never>?
+    #if os(tvOS)
+    private static let width: CGFloat = 400, spacing: CGFloat = 32
+    #else
+    private static let width: CGFloat = 188, spacing: CGFloat = 10
+    #endif
+
+    var body: some View {
+        let recents = store.recentLive
+        if !recents.isEmpty {
+            VStack(alignment: .leading, spacing: Layout.headerSpacing) {
+                HStack(alignment: .firstTextBaseline) {
+                    SectionHeader(title: L10n.text("Recent Channels"))
+                    Spacer(minLength: 12)
+                    Button(L10n.text("Clear")) { withAnimation(ContinuousMotion.settle) { store.removeRecentLive() } }
+                        .buttonStyle(.plain).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("live.recent.clear")
+                }
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: Self.spacing) {
+                        ForEach(recents, id: \.channel.id) { recent in
+                            Button { open(recent) } label: {
+                                RecentLiveCard(channel: recent.channel, place: place(of: recent), opening: opening == recent.channel.id)
+                                    .frame(width: Self.width)
+                            }
+                            .tileButton()
+                            .contextMenu {
+                                Button(role: .destructive) { withAnimation(ContinuousMotion.rows) { store.removeRecentLive(recent.channel) } } label: {
+                                    Label(L10n.text("Remove"), menuIcon: "trash")
+                                }
+                            }
+                            .accessibilityIdentifier("live.recent.\(recent.channel.name)")
+                        }
+                    }
+                }
+                .scrollIndicators(.hidden)
+                .scrollClipDisabled()
+            }
+            .tvFocusSection()
+            .transition(ContinuousMotion.panelTransition)
+            .onDisappear { task?.cancel(); opening = nil }
+        }
+    }
+
+    private func place(of recent: LastLiveChannel) -> String {
+        store.liveSources.first { $0.id == recent.source }.map { LiveSourceCard.split($0.name).title } ?? recent.channel.displayGroup
+    }
+
+    private func open(_ recent: LastLiveChannel) {
+        task?.cancel()
+        guard let source = store.liveSources.first(where: { $0.id == recent.source }) else { opening = nil; return store.watch(recent.channel, on: .recents) }
+        opening = recent.channel.id
+        task = Task {
+            let playlist = await Self.playlist(source, within: .seconds(4))
+            guard !Task.isCancelled else { return }
+            opening = nil
+            guard store.playing == nil else { return }
+            if let playlist, let found = recent.match(in: playlist.channels) {
+                store.watch(found, from: playlist, of: source)
+            } else {
+                store.watch(recent.channel, on: .recents)
+            }
+        }
+    }
+
+    private static func playlist(_ source: LiveSource, within limit: Duration) async -> LivePlaylist? {
+        await withTaskGroup(of: LivePlaylist?.self) { group in
+            group.addTask { try? await HTTPClient().playlist(source) }
+            group.addTask { try? await Task.sleep(for: limit); return nil }
+            defer { group.cancelAll() }
+            return await group.next() ?? nil
+        }
+    }
+}
+
+private struct RecentLiveCard: View {
+    @Environment(\.isFocused) private var isFocused
+    let channel: Channel
+    let place: String
+    let opening: Bool
+    #if os(tvOS)
+    private var focused: Bool { isFocused }
+    private let padding: CGFloat = 18, radius: CGFloat = 28
+    #else
+    private let focused = false
+    private let padding: CGFloat = 10, radius: CGFloat = 16
+    #endif
+    var body: some View {
+        HStack(spacing: padding) {
+            ChannelLogo(channel: channel, size: 40)
+                .overlay {
+                    if opening {
+                        ZStack { Color.black.opacity(0.45); ProgressView().tint(.white).appControlSize(.small) }
+                            .clipShape(RoundedRectangle(cornerRadius: 40 * 0.28, style: .continuous))
+                            .transition(.opacity)
+                    }
+                }
+                .animation(.easeOut(duration: 0.2), value: opening)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(channel.displayName).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    .foregroundStyle(focused ? Color.black : Color.primary)
+                Text(place).font(.caption).lineLimit(1)
+                    .foregroundStyle(focused ? Color.black.opacity(0.6) : Color.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(padding)
+        .background { TileSurface(focused: focused, radius: radius) }
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -226,7 +354,10 @@ struct LiveSourceGrid: View {
     }
 
     private func playlistSection(_ title: String, _ playlists: [LiveSource]) -> some View {
-        let folded = collapsed.contains(title)
+        // Folding is the Live tab's, where the heading that unfolds it shows. Watch Now lists the playlists
+        // untitled (`titled: false`): honouring the fold there hid every imported playlist with no way to
+        // bring it back from that page, leaving only the built-in platforms (#4341).
+        let folded = titled && collapsed.contains(title)
         return VStack(alignment: .leading, spacing: Layout.headerSpacing) {
             if titled {
                 Button {
@@ -1397,12 +1528,14 @@ struct FavoritesView: View {
     /// The comic favorites (#9080), as their own page's grid draws them: new chapters first and
     /// badged, removal on a long press.
     private func mangaSection(_ favorites: [MangaLibrary.Favorite]) -> some View {
-        VStack(alignment: .leading, spacing: Layout.headerSpacing) {
+        let remaining = MangaProgressText.remainingCounts()
+        return VStack(alignment: .leading, spacing: Layout.headerSpacing) {
             SectionHeader(title: L10n.text("Manga"))
             LazyVGrid(columns: MangaLayout.columns, alignment: .leading, spacing: Layout.gridRowSpacing) {
                 ForEach(favorites) { favorite in
                     MangaComicLink(comic: favorite.comic, caption: MangaProgressText.updates([favorite.comic])[favorite.id],
-                                   showsSource: true, newChapters: mangaStore.newChapters(favorite.comic))
+                                   showsSource: true, newChapters: mangaStore.newChapters(favorite.comic),
+                                   remainingChapters: remaining[favorite.id] ?? 0)
                         .contextMenu {
                             Button(L10n.text("Remove from Favorites"), systemImage: "heart.slash", role: .destructive) {
                                 withAnimation(ContinuousMotion.rows) { mangaStore.toggleFavorite(favorite.comic) }
@@ -1605,15 +1738,25 @@ struct ChannelLogo: View {
         Self.palette[channel.name.unicodeScalars.reduce(0) { $0 &+ Int($1.value) } % Self.palette.count]
     }
     @State private var loaded: ChannelLogoArt?
+    @StoredSetting(ChannelLogoAddress.key) private var logoAddress = ""
+    /// The playlist's own logo, then, for a playlist's channel, where the viewer's logo address may have one (#6846).
+    private var addresses: [URL] {
+        let own = channel.logo.map { [$0] } ?? []
+        guard !logoAddress.isEmpty, !LiveCatalog.isRoom(channel.url) else { return own }
+        return own + ChannelLogoAddress.addresses(for: channel.name, typed: logoAddress)
+    }
     /// The loaded logo or, until it arrives, the one already decoded for this address, so a row made again draws it at once.
-    private var art: ChannelLogoArt? {
-        if let loaded, loaded.url == channel.logo { return loaded }
-        return channel.logo.flatMap(ChannelLogoArt.cached)
+    private func art(_ addresses: [URL]) -> ChannelLogoArt? {
+        if let loaded, addresses.contains(loaded.url) { return loaded }
+        return addresses.lazy.compactMap(ChannelLogoArt.cached).first
     }
     var body: some View {
         #if os(tvOS)
         let size: CGFloat = 72
         #endif
+        let addresses = self.addresses
+        let art = self.art(addresses)
+        let shown = art?.url
         ZStack {
             LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
             Text(String(channel.name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased())
@@ -1625,12 +1768,55 @@ struct ChannelLogo: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
-        .task(id: channel.logo) {
-            guard !cachedOnly, let url = channel.logo, art == nil else { return }
-            loaded = await ChannelLogoArt.load(url)
+        .task(id: addresses) {
+            // A logo from further down the list shows meanwhile, but the ones before it are still tried: the playlist's
+            // own takes its place once it loads again.
+            guard !cachedOnly, shown != addresses.first else { return }
+            for url in addresses where !ChannelLogoArt.isMissing(url) {
+                if let found = ChannelLogoArt.cached(url) { loaded = found; return }
+                if let found = await ChannelLogoArt.load(url) { loaded = found; return }
+                guard !Task.isCancelled else { return }
+                // The playlist's own logo is asked for again on each visit, as before.
+                if url != channel.logo { ChannelLogoArt.setMissing(url) }
+            }
         }
     }
 }
+
+#if !os(tvOS)
+/// Settings › Live TV › Channel Logo Address (#6846): the address, typed in an alert as a playlist's guide address is.
+struct ChannelLogoAddressRow: View {
+    @StoredSetting(ChannelLogoAddress.key) private var address = ""
+    @State private var editing = false
+    @State private var text = ""
+
+    private var status: String {
+        if address.isEmpty { return L10n.text("Off") }
+        guard let template = ChannelLogoAddress.template(address) else { return L10n.text("The address needs http(s) and {name} in it.") }
+        return URL(string: template.replacingOccurrences(of: "{name}", with: "name"))?.host() ?? template
+    }
+
+    var body: some View {
+        Button { text = address; editing = true } label: {
+            FormLabel(symbol: "photo.fill", tint: .orange, title: L10n.text("Channel Logo Address"), subtitle: status)
+                .foregroundStyle(.primary)
+        }
+        .accessibilityIdentifier("settings.liveLogoAddress")
+        .alert(L10n.text("Channel Logo Address"), isPresented: $editing) {
+            TextField("https://…/{name}.png", text: $text)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .keyboardType(.URL)
+                #endif
+            Button(L10n.text("Save")) { address = text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            Button(L10n.text("Cancel"), role: .cancel) {}
+        } message: {
+            Text(L10n.text("For channels whose playlist gives no logo: an address with {name} where the channel's name goes. Leave it empty to look nothing up."))
+        }
+    }
+}
+#endif
 
 /// A channel's logo and the plate it sits on: light grey, or dark grey for a light logo with a transparent background,
 /// whose white lettering vanished on the light plate (#3643).
@@ -1642,6 +1828,12 @@ struct ChannelLogoArt {
 
     /// NSCache is safe from any thread; the tone is worked out once per logo.
     private nonisolated(unsafe) static let tones = NSCache<NSURL, NSNumber>()
+
+    /// Addresses that had no logo, and when they were asked: a logo address has none for many channels, and a list
+    /// would ask for them again each time a row comes on screen.
+    private static let missing = OSAllocatedUnfairLock(initialState: [URL: Date]())
+    static func isMissing(_ url: URL) -> Bool { missing.withLock { $0[url].map { Date().timeIntervalSince($0) < 600 } ?? false } }
+    static func setMissing(_ url: URL) { missing.withLock { $0[url] = Date() } }
 
     static func cached(_ url: URL) -> ChannelLogoArt? {
         guard let image = PosterPalette.cachedImage(url), let light = tones.object(forKey: url as NSURL) else { return nil }
@@ -1743,6 +1935,12 @@ struct LiveSourcesEditor: View {
     private let presented: Bool
     init(presented: Bool) { self.presented = presented }
     @State private var removing: SubscriptionEntry?
+    #if !os(tvOS)
+    /// A playlist added as its own subscription being renamed here (#7947), and the name being typed. Not on Apple TV, whose
+    /// pushed pages hang with an alert: Settings › Subscriptions renames it there.
+    @State private var renaming: SubscriptionEntry?
+    @State private var renameDraft = ""
+    #endif
     /// The page this is to `ImportConflictDialog`: a question about a picked file's name shows here only (#1682).
     @State private var conflictPresenter = UUID()
     /// Groups folded away in the Hide or Show Live TV list, by section id, like Hide or Show Sources (#5568).
@@ -1872,6 +2070,7 @@ struct LiveSourcesEditor: View {
             }
         }
         .confirmationDialog(removeTitle, isPresented: removingShown, titleVisibility: .visible) { removeActions } message: { removeMessage }
+        .background { renameAlert }
         .copyingFileImporter(isPresented: $choosesFile, allowedContentTypes: SubscriptionFile.types, allowsMultipleSelection: true) { result in
             store.importConflicts.start(conflictPresenter) { await store.importSubscriptionFiles(result, presenter: conflictPresenter) }
         }
@@ -1890,6 +2089,15 @@ struct LiveSourcesEditor: View {
     private var removeMessage: some View { Text(L10n.text("It was added as a subscription of its own, so the subscription is removed too.")) }
 
     #if !os(tvOS)
+    /// Renaming writes the subscription's name, as its settings page does; empty brings back its own title.
+    private var renameAlert: some View {
+        Color.clear.alert(L10n.text("Rename"), isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField(L10n.text("Name"), text: $renameDraft)
+            Button(L10n.text("Cancel"), role: .cancel) {}
+            Button(L10n.text("Rename")) { if let renaming { store.renameSubscription(renaming, to: renameDraft) } }
+        }
+    }
+
     private func row(_ source: LiveSource) -> some View {
         let isShown = shown(source)
         let entry = store.playlistSubscription(source)
@@ -1919,6 +2127,7 @@ struct LiveSourcesEditor: View {
         }
         .contextMenu {
             if let entry {
+                Button { renaming = entry; renameDraft = entry.name } label: { Label(L10n.text("Rename"), menuIcon: "pencil") }
                 Button(role: .destructive) { removing = entry } label: { Label(L10n.text("Remove Playlist"), menuIcon: "trash") }
             }
         }

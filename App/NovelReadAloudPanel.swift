@@ -27,6 +27,9 @@ struct NovelReadAloudPanel: View {
             }
             transport
             rates
+            #if !os(tvOS)
+            fineRate
+            #endif
             if let failure = reading.failure {
                 Text(failure).font(.caption).opacity(0.75).multilineTextAlignment(.center)
             } else if active, reading.kokoroFailed {
@@ -143,6 +146,30 @@ extension NovelReadAloudPanel {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.text("Speed"))
     }
+
+    #if !os(tvOS)
+    /// The speed in use, a twentieth slower or faster at a time (#9864): the buttons above go by quarters.
+    private var fineRate: some View {
+        HStack(spacing: 14) {
+            fineStep(-1, symbol: "minus", label: L10n.text("Decrease"))
+            Text(Self.rateLabel(reading.rate)).font(.footnote.monospacedDigit().weight(.semibold))
+                .frame(minWidth: 52)
+                .accessibilityLabel(L10n.text("Speed"))
+                .accessibilityValue(Self.rateLabel(reading.rate))
+                .accessibilityIdentifier("novel.readAloud.rate")
+            fineStep(1, symbol: "plus", label: L10n.text("Increase"))
+        }
+    }
+
+    private func fineStep(_ steps: Int, symbol: String, label: String) -> some View {
+        let next = NovelReadAloudSpeed.stepped(reading.rate, by: steps)
+        return Button { reading.rate = next } label: { Image(systemName: symbol) }
+            .buttonStyle(NovelRoundButtonStyle(size: 32))
+            .buttonRepeatBehavior(.enabled)
+            .disabled(abs(next - reading.rate) < 0.001)
+            .accessibilityLabel(label)
+    }
+    #endif
 
     static func rateLabel(_ rate: Double) -> String {
         rate.formatted(.number.precision(.fractionLength(0...2))) + "×"
@@ -334,6 +361,8 @@ struct NovelVoicePicker: View {
     @State private var reading = NovelReadAloud.shared
     @State private var kokoro = KokoroModel.shared
     @State private var showsAISettings = false
+    @State private var confirmsDelete = false
+    @State private var voiceBytes: Int64 = 0
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -375,6 +404,28 @@ struct NovelVoicePicker: View {
                         }
                     } footer: {
                         Text(L10n.text("Read with your own API key through MiMo, Doubao, OpenAI or a compatible service."))
+                    }
+                    // About 200 to 400 MB that nothing could free (#10143).
+                    if kokoro.isReady {
+                        Section {
+                            Button(role: .destructive) { confirmsDelete = true } label: {
+                                HStack {
+                                    Label(L10n.text("Delete Downloaded Voices"), menuIcon: "trash")
+                                    Spacer(minLength: 8)
+                                    if voiceBytes > 0 {
+                                        Text(ByteCountFormatter.string(fromByteCount: voiceBytes, countStyle: .file)).foregroundStyle(.secondary).monospacedDigit()
+                                    }
+                                }
+                            }
+                            .accessibilityIdentifier("novel.voices.delete")
+                            .confirmationDialog(L10n.text("Delete Downloaded Voices?"), isPresented: $confirmsDelete, titleVisibility: .visible) {
+                                Button(L10n.text("Delete"), role: .destructive) { withAnimation(ContinuousMotion.rows) { reading.deleteVoices() } }
+                                Button(L10n.text("Cancel"), role: .cancel) {}
+                            } message: {
+                                Text(L10n.text("Reading in one of them stops. You can download them again at any time."))
+                            }
+                        }
+                        .task { voiceBytes = await Task.detached(priority: .utility) { KokoroModel.size() + NovelSpeechCache.size() }.value }
                     }
                 }
                 .onAppear { scroller.scrollTo(reading.voice.id, anchor: .center) }

@@ -25,6 +25,16 @@ public struct MangaComic: Codable, Hashable, Sendable, Identifiable {
         self.tags = tags; self.description = description; self.stars = stars
     }
 
+    /// Whether every word typed is in the title, the subtitle (often the author) or a tag, ignoring
+    /// case and width: what searching Favorites, Continue Reading and Bookmarks keeps (#4720).
+    public func matches(_ text: String) -> Bool {
+        let words = text.split(whereSeparator: \.isWhitespace)
+        let fields = [title, subtitle] + tags
+        return words.allSatisfy { word in
+            fields.contains { $0.range(of: word, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) != nil }
+        }
+    }
+
     init?(_ value: Any?, source: String) {
         guard let item = value as? [String: Any], let id = MangaValue.string(item["id"]), !id.isEmpty else { return nil }
         self.init(id: id, sourceKey: source, title: MangaValue.string(item["title"]) ?? "",
@@ -69,6 +79,12 @@ public struct MangaDetails: Sendable {
     public var chapterDates: [String: Date] = [:]
     /// Every chapter in reading order.
     public var chapters: [MangaChapter] { groups.flatMap(\.chapters) }
+    /// Where each group ends in `chapters`: groups are often the same comic told twice (chapters and volumes, two
+    /// translations), so what is left to read is counted in one of them.
+    public var groupEnds: [Int] {
+        var end = 0
+        return groups.map { end += $0.chapters.count; return end }
+    }
     /// A one-shot comic: Venera reads it with `loadEp(id, null)`.
     public var isSingle: Bool { chapters.isEmpty }
 

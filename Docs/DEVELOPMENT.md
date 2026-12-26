@@ -15,7 +15,7 @@ Yingxia bundles a JVM, an Android ELF/JNI compatibility layer, and a DEX convert
 - [uv](https://docs.astral.sh/uv/) for the Python host. It installs a relocatable python-build-standalone CPython; `PYTHON_HOME` can select another relocatable prefix.
 - Python 3 for localization checks and plugin inspection scripts.
 - Git and network access once, to fetch FFmpeg's and dav1d's sources and dav1d's build tools (Meson and Ninja, from PyPI into the FFmpeg cache) for `Scripts/build-apple-ffmpeg.sh`.
-- CMake and network access once, to fetch sherpa-onnx's sources and ONNX Runtime's static iOS build for `Scripts/build-apple-sherpa-onnx.sh`.
+- CMake, Python 3.10 or newer and network access once, to fetch sherpa-onnx's and ONNX Runtime's sources and its static iOS build for `Scripts/build-apple-sherpa-onnx.sh`.
 - Git and network access once, to fetch libass's, FreeType's, HarfBuzz's and FriBidi's sources (and Meson and Ninja again, into the libass cache) for `Scripts/build-apple-libass.sh`.
 - Git and network access once, to fetch mpv's and libplacebo's sources (and Meson, Ninja and Jinja2 into the mpv cache) for `Scripts/build-apple-mpv.sh`.
 
@@ -41,7 +41,7 @@ xcodegen generate
 
 `Scripts/build-apple-libass.sh` builds libass with FreeType, HarfBuzz and FriBidi (system fonts through CoreText, no fontconfig), which draws ASS/SSA subtitles with their styling; see [Subtitles](subtitles.md). It takes about two minutes, keeps its builds in `~/Library/Caches/tvbox-libass`, and links `build/LibASS/LibASS.xcframework` (`Vendor/LibASS` points there) the same way. `Scripts/verify.sh` and the release scripts run it too.
 
-`Scripts/build-apple-sherpa-onnx.sh` builds [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) with ONNX Runtime for iOS and macOS (no tvOS: ONNX Runtime has none), which runs the Kokoro voice for the novel reader's Read Aloud; see [Novel Read Aloud](novel-read-aloud.md). The first run takes about ten minutes, keeps its builds in `~/Library/Caches/tvbox-sherpa-onnx`, and links `build/SherpaOnnx/SherpaOnnx.xcframework` (`Vendor/SherpaOnnx` points there). `Scripts/verify.sh` and the release scripts run it too.
+`Scripts/build-apple-sherpa-onnx.sh` builds [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) with ONNX Runtime for iOS and macOS, which runs the Kokoro voice for the novel reader's Read Aloud (see [Novel Read Aloud](novel-read-aloud.md)) and the comic reader's AI Coloring. For tvOS it builds ONNX Runtime alone from source, for AI Coloring. The first run takes about 15 minutes, keeps its builds in `~/Library/Caches/tvbox-sherpa-onnx`, and links `build/SherpaOnnx/SherpaOnnx.xcframework` (`Vendor/SherpaOnnx` points there). `Scripts/verify.sh` and the release scripts run it too.
 
 `Scripts/build-apple-mpv.sh` builds libmpv with libplacebo against the FFmpeg and libass above (it runs their scripts first), with the patches in `Vendor/MPV/patches`, for the second player engine; see [mpv as a second player engine](mpv-player-plan.md). The first run takes about five minutes, keeps its builds in `~/Library/Caches/tvbox-mpv`, and links `build/MPV/MPV.xcframework` (`Vendor/MPV` points there). `MPV_SLICES="macos-arm64 tvos"` builds only some slices while developing. `Scripts/verify.sh` and the release scripts run it too.
 
@@ -475,16 +475,25 @@ QA (Debug builds): `-qaFestivalFeed <url>` reads another feed (a `file://` path 
 
 ### Website tabs
 
-`festivals.json` can also add tabs that show a page of the website, such as a yearly review or an activity: `tabs`, next to `festivals` (model `FestivalFeed.WebTab`, page `App/ActivityPage.swift`). iPhone, iPad and Mac show at most three at a time; Apple TV has no web view and shows none. Builds from before this skip the key.
+`festivals.json` can also add tabs: the viewer's Year in Review, or a page of the website, such as an activity. They are `tabs`, next to `festivals` (model `FestivalFeed.WebTab`, page `App/ActivityPage.swift`). iPhone, iPad and Mac show at most three at a time; Apple TV has no web view and shows none. Builds from before this skip the key.
 
 ```json
 {
   "festivals": [],
   "tabs": [
     {
-      "id": "2026-review",
-      "title": { "en": "Yearly Review", "zh-Hans": "年度回顾", "zh-Hant": "年度回顧", "ja": "今年のまとめ", "ko": "연말 결산" },
-      "url": "https://yingxia.getmegaportal.com/review",
+      "id": "2026-year",
+      "title": { "en": "Year in Review", "zh-Hans": "年度回顾", "zh-Hant": "年度回顧", "ja": "今年のまとめ", "ko": "연말 결산" },
+      "page": "yearInReview",
+      "icon": "calendar",
+      "place": "more",
+      "start": "2026-12-26T00:00:00+08:00",
+      "end": "2027-01-15T00:00:00+08:00"
+    },
+    {
+      "id": "2026-activity",
+      "title": { "en": "Activity", "zh-Hans": "活动", "zh-Hant": "活動", "ja": "イベント", "ko": "이벤트" },
+      "url": "https://yingxia.getmegaportal.com/activity",
       "icon": "sparkles",
       "place": "more",
       "identity": true,
@@ -496,6 +505,7 @@ QA (Debug builds): `-qaFestivalFeed <url>` reads another feed (a `file://` path 
 ```
 
 - `id`: never reuse one. Where the viewer dragged the tab (Edit Tab Bar), that they hid it (Hide or Show Sections) and that they opened it are remembered by it.
+- `page`: `yearInReview` is the app's own page, where people choose what their year shows and make it (`RecapEditor`, `App/RecapViews.swift`). It needs no `url`. The year is this one, or in January the last one. A page a build doesn't know shows `url`, or no tab without one.
 - `url`: https only. The tab stays on that host; links elsewhere open in the browser.
 - `icon`: `sparkles` (the default), `calendar`, `star`, `party`, `gift` or `megaphone`.
 - `place`: `more` (the default; the end of a sidebar), `first` or `last`. A phone's bar takes one visiting tab at a time, a holiday's first.

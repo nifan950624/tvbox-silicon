@@ -52,6 +52,12 @@ struct DiscoverDetailView: View {
     #endif
     /// Whether the page searches the viewer's sources by itself when it opens (#6742).
     @StoredSetting("discover.autoSearchSources") private var autoSearchesSources = true
+    /// Whether the top button starts the search on this page, where its results show: with automatic search off, until
+    /// that search has begun (#6742). Otherwise it opens the search page, and is named for that (#9717).
+    private var searchesHere: Bool { !autoSearchesSources && sources == nil }
+    private var findSourcesTitle: String {
+        store.subscription == nil ? "Add Subscription" : searchesHere ? "Search Sources" : "Global Search"
+    }
     #if !os(tvOS)
     /// The Copy Title button hides until the title is tapped, then fades away by itself.
     @State private var copyShown = false
@@ -397,7 +403,7 @@ struct DiscoverDetailView: View {
         .toolbar(.visible, for: .navigationBar)
         // The bar keeps its background, transparent over the art at the top: the synopsis and rails ran under its
         // buttons once scrolled (#3972).
-        .toolbarColorScheme(dark ? .dark : .light, for: .navigationBar)
+        .barsColorScheme(dark ? .dark : .light)
         #endif
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
@@ -703,12 +709,11 @@ struct DiscoverDetailView: View {
         Button {
             episode = nil
             if store.subscription == nil { store.section = .settings }
-            // With automatic search off, the first tap starts the search on this page, where its results show (#6742).
-            else if !autoSearchesSources, sources == nil { startSources(manual: true) }
+            else if searchesHere { startSources(manual: true) }
             else { store.searchVideos(searchName) }
         } label: {
             // One line in every language: the round buttons beside it leave it room; shrinking a little is the last resort.
-            Label(L10n.text(store.subscription == nil ? "Add Subscription" : "Search Sources"), systemImage: "magnifyingglass")
+            Label(L10n.text(findSourcesTitle), systemImage: "magnifyingglass")
                 .font(.system(size: 15, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.85)
                 .modifier(DiscoverSourcePlate(dark: dark))
         }.buttonStyle(.plain).accessibilityIdentifier("discover.findSources")
@@ -743,9 +748,8 @@ struct DiscoverDetailView: View {
     /// the chosen season's once the search has finished.
     private var currentSourceMatch: SourceTitleMatch.Candidate? {
         guard let sources else { return nil }
-        guard let seasonNumber else { return sources.chosen }
-        if let chosen = sources.chosen, Self.season(of: chosen) == seasonNumber { return chosen }
-        return sources.finished ? sources.matches.first { Self.season(of: $0) == seasonNumber } : nil
+        return SourceTitleMatch.pick(matches: sources.matches, chosen: sources.chosen, season: seasonNumber,
+                                     finished: sources.finished, pickedByViewer: sources.pickedByViewer)
     }
 
     /// The season the match found it to be: also one a source numbers with a bare number (种地吧 3, #7865).
@@ -756,8 +760,15 @@ struct DiscoverDetailView: View {
     @ViewBuilder private var sourcePicker: some View {
         if let sources {
             DiscoverSourcePicker(sources: sources, selected: currentSourceMatch, searchName: searchName) { match in
-                sources.choose(match)
-                seasonNumber = Self.season(of: match)
+                // Picking a source keeps the season being looked at when that source has it, or holds the
+                // series as a whole: the two choices coexist instead of undoing each other (#10089).
+                if let seasonNumber, Self.season(of: match) != seasonNumber,
+                   let same = sources.matches.first(where: { $0.site.key == match.site.key && Self.season(of: $0) == seasonNumber }) {
+                    sources.choose(same, byViewer: true)
+                } else {
+                    sources.choose(match, byViewer: true)
+                    if !SourceTitleMatch.isWholeSeries(match) { seasonNumber = Self.season(of: match) }
+                }
             }
             .environment(store)
         }
@@ -1283,6 +1294,9 @@ private struct DiscoverSeasonPicker: View {
     private(set) var matches: [SourceTitleMatch.Candidate] = []
     /// The one whose episodes show: the best match, or the one chosen under Change Source.
     private(set) var chosen: SourceTitleMatch.Candidate?
+    /// The viewer picked `chosen` under Change Source themselves, rather than the page settling on the best
+    /// match: their source then stands while they change season (#10089).
+    private(set) var pickedByViewer = false
     /// Every source asked has answered.
     private(set) var finished = false
     /// Explicitly stopped by the viewer, unlike suspending a search when leaving its page.
@@ -1429,7 +1443,7 @@ private struct DiscoverSeasonPicker: View {
             searchedWith = signature
             generation += 1; pending = 0
             grace?.cancel(); grace = nil
-            found = []; matches = []; chosen = nil; finished = false; userStopped = false
+            found = []; matches = []; chosen = nil; pickedByViewer = false; finished = false; userStopped = false
             wanted = SourceTitleMatch.Wanted(names: TitleSearchOverride.names(ownNames + otherNames, choice: current),
                                              year: year, numberedSeasons: numberedSeasons)
             search.reset()
@@ -1502,9 +1516,10 @@ private struct DiscoverSeasonPicker: View {
         settle()
     }
 
-    func choose(_ candidate: SourceTitleMatch.Candidate) {
+    func choose(_ candidate: SourceTitleMatch.Candidate, byViewer: Bool = false) {
         grace?.cancel(); grace = nil
         chosen = candidate
+        if byViewer { pickedByViewer = true }
         // The source the page played from is the one it opens on next time (#4726).
         rememberedSource = candidate.id
         if isCurrent, context.session == nil { TitleChoice.remember(source: candidate.id, for: titleKey) }
@@ -1518,7 +1533,7 @@ private struct DiscoverSeasonPicker: View {
         guard chosen?.id == candidate.id, matches.count > 1 else { return }
         found.removeAll { $0.id == candidate.id }
         matches.removeAll { $0.id == candidate.id }
-        chosen = nil
+        chosen = nil; pickedByViewer = false
         settle()
     }
 
@@ -1606,9 +1621,8 @@ private struct DiscoverSourceEpisodes<CatalogEpisodes: View>: View {
     #endif
 
     private var currentMatch: SourceTitleMatch.Candidate? {
-        guard let selectedSeason else { return sources.chosen }
-        if let chosen = sources.chosen, Self.season(of: chosen) == selectedSeason { return chosen }
-        return sources.finished ? sources.matches.first { Self.season(of: $0) == selectedSeason } : nil
+        SourceTitleMatch.pick(matches: sources.matches, chosen: sources.chosen, season: selectedSeason,
+                              finished: sources.finished, pickedByViewer: sources.pickedByViewer)
     }
 
     /// The season the match found it to be: also one a source numbers with a bare number (种地吧 3, #7865).
@@ -1619,7 +1633,8 @@ private struct DiscoverSourceEpisodes<CatalogEpisodes: View>: View {
     var body: some View {
         Group {
             if let chosen = currentMatch, let config = store.subscription {
-                let number = Self.season(of: chosen)
+                // A whole series kept for the season being looked at shows that season, not its first (#10089).
+                let number = selectedSeason.flatMap { SourceTitleMatch.isWholeSeries(chosen) ? $0 : nil } ?? Self.season(of: chosen)
                 VideoDetailView(video: chosen.video, client: CatalogClient(site: chosen.site, origin: config.origin, jarURL: config.spiderURL),
                                 embed: DetailEmbed(work: item, season: number, seasonControl: seasonControl(number),
                                                    catalogFallback: { AnyView(catalogEpisodes(number)) },
@@ -1653,7 +1668,7 @@ private struct DiscoverSourceEpisodes<CatalogEpisodes: View>: View {
                                     Button {
                                         if sources.matches.isEmpty { store.searchVideos(searchName) } else { changing = true }
                                     } label: {
-                                        Label(L10n.text(sources.matches.isEmpty ? "Search Sources" : "Change Source"), systemImage: "magnifyingglass")
+                                        Label(L10n.text(sources.matches.isEmpty ? "Global Search" : "Change Source"), systemImage: "magnifyingglass")
                                     }
                                     #if os(tvOS)
                                     .glassPill()
@@ -2405,7 +2420,7 @@ extension DiscoverDetailView {
             HStack(alignment: .top, spacing: 56) {
                 VStack(alignment: .leading, spacing: 14) {
                     Button { tvFindSources() } label: {
-                        Label(L10n.text(store.subscription == nil ? "Add Subscription" : "Search Sources"), systemImage: "magnifyingglass")
+                        Label(L10n.text(findSourcesTitle), systemImage: "magnifyingglass")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(DiscoverTVActionStyle(height: 82, font: 30))
@@ -2483,8 +2498,7 @@ extension DiscoverDetailView {
     private func tvFindSources() {
         episode = nil
         if store.subscription == nil { store.section = .settings }
-        // With automatic search off, the first press starts the search on this page, where its results show (#6742).
-        else if !autoSearchesSources, sources == nil { startSources(manual: true) }
+        else if searchesHere { startSources(manual: true) }
         else { store.searchVideos(searchName) }
     }
 
@@ -2500,7 +2514,7 @@ extension DiscoverDetailView {
                         .frame(maxWidth: 1300, alignment: .leading)
                 }
                 Button { tvFindSources() } label: {
-                    Label(L10n.text(store.subscription == nil ? "Add Subscription" : "Search Sources"), systemImage: "magnifyingglass")
+                    Label(L10n.text(findSourcesTitle), systemImage: "magnifyingglass")
                         .frame(width: 380)
                 }
                 .buttonStyle(DiscoverTVActionStyle(height: 86, font: 30))
